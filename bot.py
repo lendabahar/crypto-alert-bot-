@@ -12,7 +12,7 @@ STATE_FILE = "state.json"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-API = "https://api.bybit.com/v5/market/tickers"
+API = "https://api.bytick.com/v5/market/tickers"
 
 
 def get_json(url):
