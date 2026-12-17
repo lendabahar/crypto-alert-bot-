@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: crypto-alert
-  cancel-in-progress: false
-
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -26,38 +22,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore previous market state
-        uses: actions/cache@v4
-        with:
-          path: state.json
-          key: market-state-${{ github.run_id }}
-          restore-keys: |
-            market-state-
-
-      - name: Test Telegram connection
-        if: github.event_name == 'workflow_dispatch'
+      - name: Test Telegram
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
-          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python - <<'PY'
-          import os, json, urllib.request, urllib.parse
-          url = "https://api.telegram.org/bot" + os.environ["TOKEN"] + "/sendMessage"
-          data = urllib.parse.urlencode({
-              "chat_id": os.environ["CHAT_ID"],
-              "text": "✅ اتصال ربات هشدار برقرار شد!"
-          }).encode()
-          req = urllib.request.Request(url, data=data)
-          with urllib.request.urlopen(req, timeout=30) as r:
-              result = json.loads(r.read())
-          if not result.get("ok"):
-              raise RuntimeError("Telegram test failed")
-          print("Telegram connection OK")
-          PY
+          python -c 'import os, urllib.parse, urllib.request; u="https://api.telegram.org/bot"+os.environ["TELEGRAM_BOT_TOKEN"]+"/sendMessage"; d=urllib.parse.urlencode({"chat_id":os.environ["TELEGRAM_CHAT_ID"],"text":"Telegram connection OK!"}).encode(); print(urllib.request.urlopen(urllib.request.Request(u,data=d),timeout=30).read().decode())'
 
       - name: Run market scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py
-￼Enter
