@@ -1,0 +1,63 @@
+
+name: Crypto Funding Alert
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crypto-alert
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore previous market state
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: market-state-${{ github.run_id }}
+          restore-keys: |
+            market-state-
+
+      - name: Test Telegram connection
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          import os, json, urllib.request, urllib.parse
+          url = "https://api.telegram.org/bot" + os.environ["TOKEN"] + "/sendMessage"
+          data = urllib.parse.urlencode({
+              "chat_id": os.environ["CHAT_ID"],
+              "text": "✅ اتصال ربات هشدار برقرار شد!"
+          }).encode()
+          req = urllib.request.Request(url, data=data)
+          with urllib.request.urlopen(req, timeout=30) as r:
+              result = json.loads(r.read())
+          if not result.get("ok"):
+              raise RuntimeError("Telegram test failed")
+          print("Telegram connection OK")
+          PY
+
+      - name: Run market scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python bot.py
+￼Enter
