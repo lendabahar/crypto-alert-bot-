@@ -9,12 +9,11 @@ import urllib.error
 MIN_FUNDING = -0.001
 MIN_OI_USD = 1_000_000
 
+API = "https://api.bytick.com"
 STATE_FILE = "state.json"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-
-API = "https://api.bytick.com/v5/market/tickers"
 
 
 def get_json(url):
@@ -28,11 +27,21 @@ def get_json(url):
 
     try:
         with urllib.request.urlopen(req, timeout=30) as response:
-            return json.loads(response.read().decode())
+            data = json.loads(response.read().decode())
+
+        if data.get("retCode", 0) != 0:
+            raise RuntimeError(
+                "Bybit API response: " + str(data)
+            )
+
+        return data
 
     except urllib.error.HTTPError as e:
         print("HTTP ERROR:", e.code)
-        print("SERVER MESSAGE:", e.read().decode(errors="replace")[:1000])
+        print(
+            "SERVER MESSAGE:",
+            e.read().decode(errors="replace")[:1000]
+        )
         raise
 
 
@@ -53,7 +62,7 @@ def send_telegram(message):
         result = json.loads(response.read().decode())
 
     if not result.get("ok"):
-        raise RuntimeError("Telegram message failed")
+        raise RuntimeError("Telegram sending failed")
 
 
 def load_state():
@@ -69,17 +78,54 @@ def save_state(state):
         json.dump(state, f)
 
 
+def get_perpetual_symbols():
+    symbols = set()
+    cursor = None
+
+    while True:
+        params = {
+            "category": "linear",
+            "limit": 1000
+        }
+
+        if cursor:
+            params["cursor"] = cursor
+
+        url = API + "/v5/market/instruments-info?" + \
+            urllib.parse.urlencode(params)
+
+        result = get_json(url)
+        items = result["result"]["list"]
+
+        for item in items:
+            if (
+                item.get("contractType") == "LinearPerpetual"
+                and item.get("quoteCoin") == "USDT"
+                and item.get("status") == "Trading"
+            ):
+                symbols.add(item["symbol"])
+
+        cursor = result["result"].get("nextPageCursor")
+
+        if not cursor:
+            break
+
+    return symbols
+
+
 def scan_market():
-    url = API + "?category=linear"
+    print("Starting market scan...")
 
+    perpetual_symbols = get_perpetual_symbols()
+
+    print("USDT perpetual symbols:", len(perpetual_symbols))
+
+    url = API + "/v5/market/tickers?category=linear"
     result = get_json(url)
-
-    if result.get("retCode") != 0:
-        raise RuntimeError("Bybit API error: " + str(result))
 
     coins = result["result"]["list"]
 
-    print("Total received symbols:", len(coins))
+    print("Received tickers:", len(coins))
 
     old_state = load_state()
     new_state = {}
@@ -90,7 +136,7 @@ def scan_market():
     for coin in coins:
         symbol = coin.get("symbol", "")
 
-        if not symbol.endswith("USDT"):
+        if symbol not in perpetual_symbols:
             continue
 
         try:
@@ -100,6 +146,7 @@ def scan_market():
         except (ValueError, KeyError, TypeError):
             continue
 
+        previous = old_state.get(symbol)
         new_state[symbol] = funding
 
         if oi < MIN_OI_USD:
@@ -110,8 +157,6 @@ def scan_market():
 
         eligible += 1
 
-        previous = old_state.get(symbol)
-
         if previous is None:
             continue
 
@@ -119,12 +164,12 @@ def scan_market():
             continue
 
         alerts.append(
-            f"🔔 هشدار بازار\n\n"
+            f"🔔 هشدار فاندینگ\n\n"
             f"ارز: {symbol}\n"
             f"قیمت: {price}\n"
             f"Funding: {funding * 100:.4f}%\n"
             f"OI: ${oi:,.0f}\n"
-            f"تغییر فاندینگ: رو به منفی‌تر شدن\n"
+            f"وضعیت: فاندینگ منفی‌تر شده\n"
             f"صرافی: Bybit"
         )
 
@@ -134,9 +179,10 @@ def scan_market():
 
     if alerts:
         for i in range(0, len(alerts), 10):
-            send_telegram(
-                "\n\n----------------\n\n".join(alerts[i:i+10])
+            message = "\n\n----------------\n\n".join(
+                alerts[i:i + 10]
             )
+            send_telegram(message)
             time.sleep(1)
     else:
         print("No new matching alerts.")
