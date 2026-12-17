@@ -1,20 +1,20 @@
+
 import os
 import json
 import time
 import urllib.request
 import urllib.parse
+import urllib.error
 
-# تنظیمات هشدار
-MIN_FUNDING = -0.001   # منفی 0.1 درصد
+MIN_FUNDING = -0.001
 MIN_OI_USD = 1_000_000
+
 STATE_FILE = "state.json"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 API = "https://api.bytick.com/v5/market/tickers"
-
-
 
 
 def get_json(url):
@@ -25,13 +25,15 @@ def get_json(url):
             "Accept": "application/json"
         }
     )
+
     try:
         with urllib.request.urlopen(req, timeout=30) as response:
             return json.loads(response.read().decode())
+
     except urllib.error.HTTPError as e:
         print("HTTP ERROR:", e.code)
         print("SERVER MESSAGE:", e.read().decode(errors="replace")[:1000])
-    raise
+        raise
 
 
 def send_telegram(message):
@@ -39,12 +41,14 @@ def send_telegram(message):
         raise RuntimeError("Telegram secrets are missing")
 
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
     data = urllib.parse.urlencode({
         "chat_id": CHAT_ID,
         "text": message
     }).encode()
 
     req = urllib.request.Request(url, data=data)
+
     with urllib.request.urlopen(req, timeout=30) as response:
         result = json.loads(response.read().decode())
 
@@ -67,16 +71,23 @@ def save_state(state):
 
 def scan_market():
     url = API + "?category=linear"
+
     result = get_json(url)
 
     if result.get("retCode") != 0:
-        raise RuntimeError("Bybit API error")
+        raise RuntimeError("Bybit API error: " + str(result))
+
+    coins = result["result"]["list"]
+
+    print("Total received symbols:", len(coins))
 
     old_state = load_state()
     new_state = {}
     alerts = []
 
-    for coin in result["result"]["list"]:
+    eligible = 0
+
+    for coin in coins:
         symbol = coin.get("symbol", "")
 
         if not symbol.endswith("USDT"):
@@ -97,13 +108,13 @@ def scan_market():
         if funding > MIN_FUNDING:
             continue
 
+        eligible += 1
+
         previous = old_state.get(symbol)
 
-        # در اولین بررسی فقط اطلاعات ذخیره می‌شود.
         if previous is None:
             continue
 
-        # فاندینگ باید نسبت به بررسی قبلی منفی‌تر شده باشد.
         if funding >= float(previous):
             continue
 
@@ -119,9 +130,13 @@ def scan_market():
 
     save_state(new_state)
 
+    print("Eligible symbols:", eligible)
+
     if alerts:
         for i in range(0, len(alerts), 10):
-            send_telegram("\n\n----------------\n\n".join(alerts[i:i+10]))
+            send_telegram(
+                "\n\n----------------\n\n".join(alerts[i:i+10])
+            )
             time.sleep(1)
     else:
         print("No new matching alerts.")
