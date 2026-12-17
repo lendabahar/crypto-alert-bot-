@@ -15,13 +15,23 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 API = "https://api.bytick.com/v5/market/tickers"
 
 
+
+
 def get_json(url):
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "CryptoAlertBot/1.0"}
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json"
+        }
     )
-    with urllib.request.urlopen(req, timeout=30) as response:
-        return json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as e:
+        print("HTTP ERROR:", e.code)
+        print("SERVER MESSAGE:", e.read().decode(errors="replace")[:1000])
+    raise
 
 
 def send_telegram(message):
