@@ -6,10 +6,11 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
+API = "https://fapi.binance.com"
+
 MIN_FUNDING = -0.001
 MIN_OI_USD = 1_000_000
 
-API = "https://api.bytick.com"
 STATE_FILE = "state.json"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -29,19 +30,15 @@ def get_json(url):
         with urllib.request.urlopen(req, timeout=30) as response:
             data = json.loads(response.read().decode())
 
-        if data.get("retCode", 0) != 0:
-            raise RuntimeError(
-                "Bybit API response: " + str(data)
-            )
+        if isinstance(data, dict) and "code" in data:
+            if int(data["code"]) < 0:
+                raise RuntimeError(str(data))
 
         return data
 
     except urllib.error.HTTPError as e:
-        print("HTTP ERROR:", e.code)
-        print(
-            "SERVER MESSAGE:",
-            e.read().decode(errors="replace")[:1000]
-        )
+        print("BINANCE HTTP ERROR:", e.code)
+        print(e.read().decode(errors="replace")[:1000])
         raise
 
 
@@ -78,54 +75,22 @@ def save_state(state):
         json.dump(state, f)
 
 
-def get_perpetual_symbols():
-    symbols = set()
-    cursor = None
-
-    while True:
-        params = {
-            "category": "linear",
-            "limit": 1000
-        }
-
-        if cursor:
-            params["cursor"] = cursor
-
-        url = API + "/v5/market/instruments-info?" + \
-            urllib.parse.urlencode(params)
-
-        result = get_json(url)
-        items = result["result"]["list"]
-
-        for item in items:
-            if (
-                item.get("contractType") == "LinearPerpetual"
-                and item.get("quoteCoin") == "USDT"
-                and item.get("status") == "Trading"
-            ):
-                symbols.add(item["symbol"])
-
-        cursor = result["result"].get("nextPageCursor")
-
-        if not cursor:
-            break
-
-    return symbols
-
-
 def scan_market():
-    print("Starting market scan...")
+    print("Starting Binance Futures scan...")
 
-    perpetual_symbols = get_perpetual_symbols()
+    exchange = get_json(API + "/fapi/v1/exchangeInfo")
 
-    print("USDT perpetual symbols:", len(perpetual_symbols))
+    symbols = {
+        item["symbol"]
+        for item in exchange["symbols"]
+        if item.get("status") == "TRADING"
+        and item.get("contractType") == "PERPETUAL"
+        and item.get("quoteAsset") == "USDT"
+    }
 
-    url = API + "/v5/market/tickers?category=linear"
-    result = get_json(url)
+    print("USDT perpetual symbols:", len(symbols))
 
-    coins = result["result"]["list"]
-
-    print("Received tickers:", len(coins))
+    tickers = get_json(API + "/fapi/v1/premiumIndex")
 
     old_state = load_state()
     new_state = {}
@@ -133,29 +98,42 @@ def scan_market():
 
     eligible = 0
 
-    for coin in coins:
-        symbol = coin.get("symbol", "")
+    for coin in tickers:
+        symbol = coin.get("symbol")
 
-        if symbol not in perpetual_symbols:
+        if symbol not in symbols:
             continue
 
         try:
-            funding = float(coin["fundingRate"])
-            oi = float(coin["openInterestValue"])
-            price = float(coin["lastPrice"])
+            funding = float(coin["lastFundingRate"])
+            price = float(coin["markPrice"])
         except (ValueError, KeyError, TypeError):
             continue
 
-        previous = old_state.get(symbol)
         new_state[symbol] = funding
-
-        if oi < MIN_OI_USD:
-            continue
 
         if funding > MIN_FUNDING:
             continue
 
+        try:
+            query = urllib.parse.urlencode({"symbol": symbol})
+            oi_data = get_json(
+                API + "/fapi/v1/openInterest?" + query
+            )
+
+            oi_quantity = float(oi_data["openInterest"])
+            oi_usd = oi_quantity * price
+
+        except Exception as e:
+            print("OI unavailable:", symbol, str(e))
+            continue
+
+        if oi_usd < MIN_OI_USD:
+            continue
+
         eligible += 1
+
+        previous = old_state.get(symbol)
 
         if previous is None:
             continue
@@ -164,18 +142,16 @@ def scan_market():
             continue
 
         alerts.append(
-            f"🔔 هشدار فاندینگ\n\n"
+            f"🔔 BINANCE FUNDING ALERT\n\n"
             f"ارز: {symbol}\n"
             f"قیمت: {price}\n"
             f"Funding: {funding * 100:.4f}%\n"
-            f"OI: ${oi:,.0f}\n"
+            f"OI: ${oi_usd:,.0f}\n"
             f"وضعیت: فاندینگ منفی‌تر شده\n"
-            f"صرافی: Bybit"
+            f"صرافی: Binance"
         )
 
-    save_state(new_state)
-
-    print("Eligible symbols:", eligible)
+        time.sleep(0.05)
 
     if alerts:
         for i in range(0, len(alerts), 10):
@@ -184,10 +160,16 @@ def scan_market():
             )
             send_telegram(message)
             time.sleep(1)
-    else:
+
+    save_state(new_state)
+
+    print("Eligible symbols:", eligible)
+    print("Alerts sent:", len(alerts))
+
+    if not alerts:
         print("No new matching alerts.")
 
-    print("Scan completed:", len(alerts), "alerts")
+    print("Binance scan completed.")
 
 
 if __name__ == "__main__":
