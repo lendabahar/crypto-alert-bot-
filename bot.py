@@ -1,142 +1,198 @@
-import json
+
 import os
+import json
 import time
 import urllib.request
+import urllib.parse
 import urllib.error
-from pathlib import Path
 
-BINANCE_URL = "https://api.binance.com"
-STATE_FILE = Path("state.json")
+BASE_URL = "https://api.coingecko.com/api/v3"
+STATE_FILE = "state.json"
+
+API_KEY = os.getenv("COINGECKO_API_KEY", "").strip()
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
 TOP_N = int(os.getenv("TOP_N", "100"))
 THRESHOLD = float(os.getenv("THRESHOLD_PERCENT", "2.0"))
 
-def get_json(url):
+
+def get_json(url, headers=None):
+    request_headers = {
+        "User-Agent": "SpotMarketMonitor/1.0",
+        "accept": "application/json"
+    }
+
+    if headers:
+        request_headers.update(headers)
+
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "SpotVolatilityMonitor/1.0"}
+        headers=request_headers
     )
-    with urllib.request.urlopen(req, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8"))
 
-def telegram_send(message):
-    token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id = os.environ["TELEGRAM_CHAT_ID"]
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({
-        "chat_id": chat_id,
-        "text": message,
-        "disable_web_page_preview": True
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    except urllib.error.HTTPError as error:
+        details = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"API HTTP error {error.code}: {details[:500]}"
+        )
+
+    except Exception as error:
+        raise RuntimeError(f"Network error: {error}")
+
+
+def send_telegram(message):
+    if not BOT_TOKEN or not CHAT_ID:
+        raise RuntimeError("Telegram secrets are missing.")
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+
+    payload = urllib.parse.urlencode({
+        "chat_id": CHAT_ID,
+        "text": message
     }).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=payload,
-        headers={"Content-Type": "application/json"},
+
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
         method="POST"
     )
-    with urllib.request.urlopen(req, timeout=20) as response:
-        result = json.loads(response.read().decode("utf-8"))
-    if not result.get("ok"):
-        raise RuntimeError("Telegram API rejected the message")
+
+    result = get_json(url, {
+        "Content-Type": "application/x-www-form-urlencoded"
+    }) if False else None
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram error: {data}")
+
+    except Exception as error:
+        raise RuntimeError(f"Telegram send failed: {error}")
+
 
 def load_state():
-    if not STATE_FILE.exists():
+    if not os.path.exists(STATE_FILE):
         return {}
+
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except Exception:
         return {}
+
 
 def save_state(state):
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
+    temporary_file = STATE_FILE + ".tmp"
+
+    with open(temporary_file, "w", encoding="utf-8") as file:
+        json.dump(state, file, ensure_ascii=False, indent=2)
+
+    os.replace(temporary_file, STATE_FILE)
+
+
+def fetch_market():
+    if not API_KEY:
+        raise RuntimeError(
+            "COINGECKO_API_KEY secret is missing in GitHub."
+        )
+
+    params = urllib.parse.urlencode({
+        "vs_currency": "usd",
+        "order": "market_cap_desc",
+        "per_page": min(max(TOP_N, 1), 250),
+        "page": 1,
+        "sparkline": "false"
+    })
+
+    url = f"{BASE_URL}/coins/markets?{params}"
+
+    headers = {
+        "x-cg-demo-api-key": API_KEY
+    }
+
+    print("Downloading CoinGecko market data...")
+    return get_json(url, headers)
+
 
 def scan_market():
-    print("Downloading Binance 24-hour spot tickers...")
-    tickers = get_json(f"{BINANCE_URL}/api/v3/ticker/24hr")
+    coins = fetch_market()
 
-    # Keep liquid USDT spot pairs, excluding leveraged-token symbols.
-    excluded_suffixes = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
-    candidates = []
-    for item in tickers:
-        symbol = item.get("symbol", "")
-        if not symbol.endswith("USDT"):
+    if not isinstance(coins, list) or not coins:
+        raise RuntimeError("CoinGecko returned no market data.")
+
+    old_state = load_state()
+    new_state = {}
+    alerts = []
+
+    for coin in coins:
+        coin_id = coin.get("id")
+        name = coin.get("name", "Unknown")
+        symbol = coin.get("symbol", "").upper()
+        price = coin.get("current_price")
+
+        if not coin_id or price is None:
             continue
-        if any(symbol.endswith(suffix) for suffix in excluded_suffixes):
+
+        price = float(price)
+
+        if price <= 0:
             continue
-        try:
-            quote_volume = float(item.get("quoteVolume", 0))
-            price = float(item.get("lastPrice", 0))
-        except (TypeError, ValueError):
+
+        new_state[coin_id] = {
+            "name": name,
+            "symbol": symbol,
+            "price": price
+        }
+
+        previous = old_state.get(coin_id)
+
+        if not previous:
             continue
-        if quote_volume > 0 and price > 0:
-            candidates.append((quote_volume, symbol, price))
 
-    candidates.sort(reverse=True)
-    selected = candidates[:TOP_N]
-    if not selected:
-        raise RuntimeError("No eligible USDT spot pairs returned by Binance")
+        old_price = float(previous.get("price", 0))
 
-    previous = load_state()
-    current = {symbol: price for _, symbol, price in selected}
+        if old_price <= 0:
+            continue
 
-    if not previous:
-        save_state(current)
-        print(f"Initialized baseline for {len(current)} symbols; no alerts on first run.")
+        change = ((price - old_price) / old_price) * 100
+
+        if abs(change) >= THRESHOLD:
+            direction = "افزایش شدید" if change > 0 else "کاهش شدید"
+
+            alerts.append(
+                f"{direction}\n"
+                f"ارز: {name} ({symbol})\n"
+                f"قیمت فعلی: ${price:,.8f}\n"
+                f"تغییر از اجرای قبلی: {change:+.2f}%"
+            )
+
+    if not old_state:
+        save_state(new_state)
+        print("First run completed. Baseline saved; no alert sent.")
         return
 
-    alerts = []
-    for _, symbol, price in selected:
-        old = previous.get(symbol)
-        if old is None:
-            continue
-        try:
-            old = float(old)
-        except (TypeError, ValueError):
-            continue
-        if old <= 0:
-            continue
-
-        change = (price - old) / old * 100
-        if change >= THRESHOLD:
-            alerts.append((symbol, change, price, "馃搱 丕賮夭丕蹖卮 卮丿蹖丿"))
-        elif change <= -THRESHOLD:
-            alerts.append((symbol, change, price, "馃搲 讴丕賴卮 卮丿蹖丿"))
-
-    # Save the latest snapshot even if Telegram delivery fails only after alerts are sent.
     if alerts:
-        alerts.sort(key=lambda x: abs(x[1]), reverse=True)
-        chunks = []
-        header = (
-            "馃毃 賴卮丿丕乇 賳賵爻丕賳 亘丕夭丕乇 丕爻倬丕鬲 Binance\n"
-            f"鬲睾蹖蹖乇 賳爻亘鬲 亘賴 亘乇乇爻蹖 賯亘賱蹖 (丨丿賵丿 鄣 丿賯蹖賯賴)\n"
-            f"丌爻鬲丕賳賴 賴卮丿丕乇: 卤{THRESHOLD:.2f}%\n\n"
-        )
-        lines = []
-        for symbol, change, price, label in alerts:
-            lines.append(
-                f"{label}\n"
-                f"{symbol}: {change:+.2f}%\n"
-                f"賯蹖賲鬲 賮毓賱蹖: {price:.10g} USDT\n"
-            )
-        # Telegram message limit is 4096 characters.
-        message = header
-        for line in lines:
-            if len(message) + len(line) > 3800:
-                chunks.append(message)
-                message = header + "(丕丿丕賲賴 賴卮丿丕乇賴丕)\n\n"
-            message += line + "\n"
-        if message.strip():
-            chunks.append(message)
-        for part in chunks:
-            telegram_send(part)
-            time.sleep(1)
-        print(f"Sent {len(alerts)} alerts in {len(chunks)} Telegram message(s).")
-    else:
-        print("No symbols crossed the volatility threshold.")
+        message = "هشدار تغییر شدید قیمت اسپات\n\n"
+        message += "\n\n--------------------\n\n".join(alerts)
 
-    save_state(current)
-    print(f"Saved latest prices for {len(current)} symbols.")
+        send_telegram(message)
+        print(f"Sent {len(alerts)} alert(s) to Telegram.")
+    else:
+        print("No major price changes detected.")
+
+    save_state(new_state)
+    print(f"Saved prices for {len(new_state)} coins.")
+
 
 if __name__ == "__main__":
     scan_market()
