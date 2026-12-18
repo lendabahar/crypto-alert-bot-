@@ -1,176 +1,142 @@
-
-import os
 import json
+import os
 import time
 import urllib.request
-import urllib.parse
 import urllib.error
+from pathlib import Path
 
-API = "https://fapi.binance.com"
-
-MIN_FUNDING = -0.001
-MIN_OI_USD = 1_000_000
-
-STATE_FILE = "state.json"
-
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-
+BINANCE_URL = "https://api.binance.com"
+STATE_FILE = Path("state.json")
+TOP_N = int(os.getenv("TOP_N", "100"))
+THRESHOLD = float(os.getenv("THRESHOLD_PERCENT", "2.0"))
 
 def get_json(url):
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json"
-        }
+        headers={"User-Agent": "SpotVolatilityMonitor/1.0"}
     )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
 
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            data = json.loads(response.read().decode())
-
-        if isinstance(data, dict) and "code" in data:
-            if int(data["code"]) < 0:
-                raise RuntimeError(str(data))
-
-        return data
-
-    except urllib.error.HTTPError as e:
-        print("BINANCE HTTP ERROR:", e.code)
-        print(e.read().decode(errors="replace")[:1000])
-        raise
-
-
-def send_telegram(message):
-    if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Telegram secrets are missing")
-
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-
-    data = urllib.parse.urlencode({
-        "chat_id": CHAT_ID,
-        "text": message
-    }).encode()
-
-    req = urllib.request.Request(url, data=data)
-
-    with urllib.request.urlopen(req, timeout=30) as response:
-        result = json.loads(response.read().decode())
-
+def telegram_send(message):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id,
+        "text": message,
+        "disable_web_page_preview": True
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        result = json.loads(response.read().decode("utf-8"))
     if not result.get("ok"):
-        raise RuntimeError("Telegram sending failed")
-
+        raise RuntimeError("Telegram API rejected the message")
 
 def load_state():
+    if not STATE_FILE.exists():
+        return {}
     try:
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
         return {}
 
-
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
-
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
 
 def scan_market():
-    print("Starting Binance Futures scan...")
+    print("Downloading Binance 24-hour spot tickers...")
+    tickers = get_json(f"{BINANCE_URL}/api/v3/ticker/24hr")
 
-    exchange = get_json(API + "/fapi/v1/exchangeInfo")
+    # Keep liquid USDT spot pairs, excluding leveraged-token symbols.
+    excluded_suffixes = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+    candidates = []
+    for item in tickers:
+        symbol = item.get("symbol", "")
+        if not symbol.endswith("USDT"):
+            continue
+        if any(symbol.endswith(suffix) for suffix in excluded_suffixes):
+            continue
+        try:
+            quote_volume = float(item.get("quoteVolume", 0))
+            price = float(item.get("lastPrice", 0))
+        except (TypeError, ValueError):
+            continue
+        if quote_volume > 0 and price > 0:
+            candidates.append((quote_volume, symbol, price))
 
-    symbols = {
-        item["symbol"]
-        for item in exchange["symbols"]
-        if item.get("status") == "TRADING"
-        and item.get("contractType") == "PERPETUAL"
-        and item.get("quoteAsset") == "USDT"
-    }
+    candidates.sort(reverse=True)
+    selected = candidates[:TOP_N]
+    if not selected:
+        raise RuntimeError("No eligible USDT spot pairs returned by Binance")
 
-    print("USDT perpetual symbols:", len(symbols))
+    previous = load_state()
+    current = {symbol: price for _, symbol, price in selected}
 
-    tickers = get_json(API + "/fapi/v1/premiumIndex")
+    if not previous:
+        save_state(current)
+        print(f"Initialized baseline for {len(current)} symbols; no alerts on first run.")
+        return
 
-    old_state = load_state()
-    new_state = {}
     alerts = []
-
-    eligible = 0
-
-    for coin in tickers:
-        symbol = coin.get("symbol")
-
-        if symbol not in symbols:
+    for _, symbol, price in selected:
+        old = previous.get(symbol)
+        if old is None:
             continue
-
         try:
-            funding = float(coin["lastFundingRate"])
-            price = float(coin["markPrice"])
-        except (ValueError, KeyError, TypeError):
+            old = float(old)
+        except (TypeError, ValueError):
+            continue
+        if old <= 0:
             continue
 
-        new_state[symbol] = funding
+        change = (price - old) / old * 100
+        if change >= THRESHOLD:
+            alerts.append((symbol, change, price, "馃搱 丕賮夭丕蹖卮 卮丿蹖丿"))
+        elif change <= -THRESHOLD:
+            alerts.append((symbol, change, price, "馃搲 讴丕賴卮 卮丿蹖丿"))
 
-        if funding > MIN_FUNDING:
-            continue
-
-        try:
-            query = urllib.parse.urlencode({"symbol": symbol})
-            oi_data = get_json(
-                API + "/fapi/v1/openInterest?" + query
-            )
-
-            oi_quantity = float(oi_data["openInterest"])
-            oi_usd = oi_quantity * price
-
-        except Exception as e:
-            print("OI unavailable:", symbol, str(e))
-            continue
-
-        if oi_usd < MIN_OI_USD:
-            continue
-
-        eligible += 1
-
-        previous = old_state.get(symbol)
-
-        if previous is None:
-            continue
-
-        if funding >= float(previous):
-            continue
-
-        alerts.append(
-            f"🔔 BINANCE FUNDING ALERT\n\n"
-            f"ارز: {symbol}\n"
-            f"قیمت: {price}\n"
-            f"Funding: {funding * 100:.4f}%\n"
-            f"OI: ${oi_usd:,.0f}\n"
-            f"وضعیت: فاندینگ منفی‌تر شده\n"
-            f"صرافی: Binance"
-        )
-
-        time.sleep(0.05)
-
+    # Save the latest snapshot even if Telegram delivery fails only after alerts are sent.
     if alerts:
-        for i in range(0, len(alerts), 10):
-            message = "\n\n----------------\n\n".join(
-                alerts[i:i + 10]
+        alerts.sort(key=lambda x: abs(x[1]), reverse=True)
+        chunks = []
+        header = (
+            "馃毃 賴卮丿丕乇 賳賵爻丕賳 亘丕夭丕乇 丕爻倬丕鬲 Binance\n"
+            f"鬲睾蹖蹖乇 賳爻亘鬲 亘賴 亘乇乇爻蹖 賯亘賱蹖 (丨丿賵丿 鄣 丿賯蹖賯賴)\n"
+            f"丌爻鬲丕賳賴 賴卮丿丕乇: 卤{THRESHOLD:.2f}%\n\n"
+        )
+        lines = []
+        for symbol, change, price, label in alerts:
+            lines.append(
+                f"{label}\n"
+                f"{symbol}: {change:+.2f}%\n"
+                f"賯蹖賲鬲 賮毓賱蹖: {price:.10g} USDT\n"
             )
-            send_telegram(message)
+        # Telegram message limit is 4096 characters.
+        message = header
+        for line in lines:
+            if len(message) + len(line) > 3800:
+                chunks.append(message)
+                message = header + "(丕丿丕賲賴 賴卮丿丕乇賴丕)\n\n"
+            message += line + "\n"
+        if message.strip():
+            chunks.append(message)
+        for part in chunks:
+            telegram_send(part)
             time.sleep(1)
+        print(f"Sent {len(alerts)} alerts in {len(chunks)} Telegram message(s).")
+    else:
+        print("No symbols crossed the volatility threshold.")
 
-    save_state(new_state)
-
-    print("Eligible symbols:", eligible)
-    print("Alerts sent:", len(alerts))
-
-    if not alerts:
-        print("No new matching alerts.")
-
-    print("Binance scan completed.")
-
+    save_state(current)
+    print(f"Saved latest prices for {len(current)} symbols.")
 
 if __name__ == "__main__":
     scan_market()
